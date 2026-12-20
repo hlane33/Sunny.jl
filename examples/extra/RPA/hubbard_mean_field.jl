@@ -55,13 +55,15 @@ mft.mean_fields
 qs = [[q, 0, 0] for q in range(-0.5, 0.5, 201)]
 bands = dispersion(mft, qs)
 
-fig = Figure()
-ax = Axis(fig[1, 1]; xlabel="q (RLU)", ylabel="Energy (t)", title="U = $U, n = 0.5")
-lines!(ax, first.(qs), bands.up[1, :]; label="↑")
-lines!(ax, first.(qs), bands.down[1, :]; label="↓")
-hlines!(ax, mft.μ; color=:black, linestyle=:dash, label="μ")
-axislegend(ax)
-fig
+begin
+    fig = Figure()
+    ax = Axis(fig[1, 1]; xlabel="q (RLU)", ylabel="Energy (t)", title="U = $U, n = 0.5")
+    lines!(ax, first.(qs), bands.up[1, :]; label="↑")
+    lines!(ax, first.(qs), bands.down[1, :]; label="↓")
+    hlines!(ax, mft.μ; color=:black, linestyle=:dash, label="μ")
+    axislegend(ax)
+    fig
+end
 
 # ### Stoner transition
 #
@@ -83,12 +85,14 @@ Us = range(0, 10, 41)
 ms = [magnetization(U; filling=0.5, kT) for U in Us]
 Uc = 2π * t * sin(π * 0.5 / 2)
 
-fig = Figure()
-ax = Axis(fig[1, 1]; xlabel="U (t)", ylabel="|n↑ - n↓|", title="Stoner transition, n = 0.5")
-scatterlines!(ax, Us, ms)
-vlines!(ax, Uc; color=:black, linestyle=:dash, label="U_c (T = 0)")
-axislegend(ax; position=:lt)
-fig
+begin
+    fig = Figure()
+    ax = Axis(fig[1, 1]; xlabel="U (t)", ylabel="|n↑ - n↓|", title="Stoner transition, n = 0.5")
+    scatterlines!(ax, Us, ms)
+    vlines!(ax, Uc; color=:black, linestyle=:dash, label="U_c (T = 0)")
+    axislegend(ax; position=:lt)
+    fig
+end
 
 # ### Antiferromagnet at half filling
 #
@@ -109,13 +113,15 @@ mft2 = MeanFieldTheory(sys2; filling=1, kT, dq=0.002, init=:system)
 
 bands2 = dispersion(mft2, qs)
 
-fig = Figure()
-ax = Axis(fig[1, 1]; xlabel="q (RLU)", ylabel="Energy (t)", title="Néel state, U = 4, n = 1")
-for b in axes(bands2.up, 1)
-    lines!(ax, first.(qs), bands2.up[b, :]; color=:blue)
+begin
+    fig = Figure()
+    ax = Axis(fig[1, 1]; xlabel="q (RLU)", ylabel="Energy (t)", title="Néel state, U = 4, n = 1")
+    for b in axes(bands2.up, 1)
+        lines!(ax, first.(qs), bands2.up[b, :]; color=:blue)
+    end
+    hlines!(ax, mft2.μ; color=:black, linestyle=:dash)
+    fig
 end
-hlines!(ax, mft2.μ; color=:black, linestyle=:dash)
-fig
 
 # ### RPA dynamical structure factor
 #
