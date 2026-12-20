@@ -89,9 +89,9 @@ mutable struct Interactions
 end
 
 mutable struct ElectronicInteractions
-    # Onsite coupling is either an N×N Hermitian matrix or possibly renormalized
-    # Stevens coefficients, depending on the mode :SUN or :dipole.
-    onsite :: Vector{Float64}
+    # Spin-resolved onsite potential (V_up, V_down)
+    onsite :: Vec2
+    # Hubbard U
     hubbard :: Float64
     # Pair couplings for every bond that starts at the given atom
     pair :: Vector{ElectronicPairCoupling}

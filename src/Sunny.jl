@@ -132,6 +132,9 @@ export SCGA, magnetic_susceptibility_per_site
 include("RPA/RPA_aliasing.jl")
 include("RPA/RPA_hamiltonian.jl")
 include("RPA/RPA_interactions.jl")
+include("RPA/RPA_intensities.jl")
+export set_hopping!, set_hopping_at!, set_onsite_potential!, set_onsite_potential_at!, set_hubbard!,
+    set_hubbard_at!, set_mean_field!, MeanFieldTheory, RPA
 
 include("EntangledUnits/TypesAndAliasing.jl")
 include("EntangledUnits/EntangledUnits.jl")

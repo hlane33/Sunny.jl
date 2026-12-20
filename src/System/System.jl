@@ -116,7 +116,7 @@ function ElectronicSystem(crystal::Crystal;
 end
 
 function Base.show(io::IO, sys::ElectronicSystem) 
-    print(io, "System($(supercell_to_str(sys.dims, sys.crystal))")
+    print(io, "ElectronicSystem($(supercell_to_str(sys.dims, sys.crystal))")
 end
 
 function Base.show(io::IO, ::MIME"text/plain", sys::ElectronicSystem) 

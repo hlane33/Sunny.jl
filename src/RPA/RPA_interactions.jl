@@ -1,4 +1,18 @@
-function set_onsite_potential!(sys::ElectronicSystem, V::Vector{Float64}, i::Int)
+# Convert a user-supplied onsite potential to spin-resolved form (V_up, V_down).
+# A scalar is applied equally to both spins.
+to_onsite_potential(V::Number) = Vec2(V, V)
+function to_onsite_potential(V)
+    length(V) == 2 || error("Onsite potential must be a scalar or a pair (V_up, V_down).")
+    return Vec2(V)
+end
+
+"""
+    set_onsite_potential!(sys::ElectronicSystem, V, i::Int)
+
+Set the onsite potential for atom `i` and all symmetry-equivalent atoms. `V` is
+either a scalar, applied to both spins, or a pair `(V_up, V_down)`.
+"""
+function set_onsite_potential!(sys::ElectronicSystem, V, i::Int)
     is_homogeneous(sys) || error("Use `set_onsite_potential_at!` for an inhomogeneous system.")
     ints = interactions_homog(sys)
 
@@ -17,8 +31,7 @@ function set_onsite_potential!(sys::ElectronicSystem, V::Vector{Float64}, i::Int
         println("Overriding potential for atom $i.")
     end
 
-    onsite = V
-
+    onsite = to_onsite_potential(V)
 
     cryst = sys.crystal
     for j in all_symmetry_related_atoms(cryst, i)
@@ -31,7 +44,7 @@ function set_onsite_potential_at!(sys::ElectronicSystem, V, site::Site)
 
     ints = interactions_inhomog(sys)
     site = to_cartesian(site)
-    ints[site].onsite = V
+    ints[site].onsite = to_onsite_potential(V)
 end
 
 function set_hopping_at_aux!(sys::ElectronicSystem, hopping::Float64, site1::Site, site2::Site, offset)
@@ -48,8 +61,14 @@ function set_hopping_at_aux!(sys::ElectronicSystem, hopping::Float64, site1::Sit
     replace_coupling!(ints[site2].pair, ElectronicPairCoupling(reverse(bond), hopping))
 end
 
-function set_hopping_at!(sys::ElectronicSystem, hopping::Float64, site1::Site, site2::Site; offset=nothing) 
-    set_hopping_at_aux!(sys, hopping, site1, site2, offset)
+"""
+    set_hopping_at!(sys::ElectronicSystem, t, site1, site2; offset=nothing)
+
+Set the hopping `t` between two sites of an inhomogeneous system (see
+`to_inhomogeneous`). The `offset` selects a periodic image if ambiguous.
+"""
+function set_hopping_at!(sys::ElectronicSystem, hopping::Real, site1::Site, site2::Site; offset=nothing)
+    set_hopping_at_aux!(sys, Float64(hopping), site1, site2, offset)
     return
 end
 
@@ -145,18 +164,31 @@ function clone_interactions(int::ElectronicInteractions)
     return ElectronicInteractions(onsite, hubbard, copy(pair))
 end
 
-function set_hopping!(sys::ElectronicSystem, hopping, bond; ) 
+"""
+    set_hopping!(sys::ElectronicSystem, t, bond::Bond)
+
+Set the hopping amplitude `t` on `bond` and all symmetry-equivalent bonds. The
+kinetic term is ``-t \\sum_σ (c^†_{iσ} c_{jσ} + \\mathrm{h.c.})``. Call once per
+inequivalent bond.
+"""
+function set_hopping!(sys::ElectronicSystem, hopping::Real, bond::Bond)
     is_homogeneous(sys) || error("Use `set_hopping_at!` for an inhomogeneous system.")
-    set_hopping_aux!(sys, hopping, bond)
+    set_hopping_aux!(sys, Float64(hopping), bond)
     return
 end
 
 #stopgap
 function empty_electronic_anisotropy(;)
-        return zeros(Float64, 2)
+    return zero(Vec2)
 end
 
-function set_hubbard!(sys::ElectronicSystem, U::Float64, i::Int)
+"""
+    set_hubbard!(sys::ElectronicSystem, U, i::Int)
+
+Set the Hubbard repulsion ``U n_{i↑} n_{i↓}`` for atom `i` and all
+symmetry-equivalent atoms.
+"""
+function set_hubbard!(sys::ElectronicSystem, U::Real, i::Int)
     is_homogeneous(sys) || error("Use `set_hubbard_at!` for an inhomogeneous system.")
     ints = interactions_homog(sys)
 

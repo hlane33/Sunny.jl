@@ -240,39 +240,6 @@ function sites_to_internal_bond(sys::ElectronicSystem, site1::CartesianIndex{4},
     end
 end
 
-struct RPA 
-    sys            :: ElectronicSystem
-    # data           :: Union{SWTDataDipole, SWTDataSUN}
-    measure        :: MeasureSpec
-    regularization :: Float64
-end
-
-function RPA(sys::ElectronicSystem; measure::Union{Nothing, MeasureSpec}, regularization=1e-8, energy_ϵ=nothing)
-    if !isnothing(energy_ϵ)
-        @warn "Keyword argument energy_ϵ is deprecated! Use `regularization` instead."
-        regularization = energy_ϵ
-    end
-
-    measure = @something measure empty_measurespec(sys)
-    if size(eachsite(sys)) != size(measure.observables)[2:5]
-        error("Size mismatch. Check that measure is built using consistent system.")
-    end
-
-    # Create a single enlarged chemical cell that matches the full system size
-    # while preserving the system's linear site order.
-    new_cryst = resize_and_flatten_crystal(sys.crystal, sys.dims)
-
-    # Create a new system with dims (1,1,1). A clone happens in all cases.
-    sys = reshape_supercell_aux(sys, new_cryst, (1,1,1))
-
-    # Rotate local operators to quantization axis
-    # data = swt_data(sys, measure)
-    # TODO figure out data for this struct
-    # return SpinWaveTheory(sys, data, measure, regularization)
-    return RPA(sys, measure, regularization)
-end
-
-
 function all_dipole_observables(sys::ElectronicSystem; )
     observables = zeros(Vec3, 3, size(eachsite(sys))...)
     for site in eachsite(sys)
@@ -324,7 +291,7 @@ function ssf_custom_bm(f, sys::ElectronicSystem; u, v, formfactors=nothing)
 end
 
 """
-    ssf_perp(sys::System; apply_g=true, formfactors=nothing)
+    ssf_perp(sys::ElectronicSystem; formfactors=nothing)
 
 Specify measurement of the spin structure factor with contraction by
 ``(I-𝐪⊗𝐪/q^2)``. The contracted value provides an estimate of unpolarized
@@ -355,7 +322,7 @@ function ssf_perp(sys::ElectronicSystem;  formfactors=nothing)
 end
 
 """
-    ssf_trace(sys::System; apply_g=true, formfactors=nothing)
+    ssf_trace(sys::ElectronicSystem; formfactors=nothing)
 
 Specify measurement of the spin structure factor, with trace over spin
 components. This quantity can be useful for checking quantum sum rules.
@@ -380,26 +347,3 @@ function to_standard_rlu(sys::ElectronicSystem, q_reshaped)
     return orig_crystal(sys).recipvecs \ (sys.crystal.recipvecs * q_reshaped)
 end
 
-
-mutable struct MeanFieldTheory 
-    sys            :: ElectronicSystem
-    ne             :: Float64
-    μ              :: Float64
-    mean_fields    :: Array{Vec2, 4}
-    regularization :: Float64
-end
-
-function MeanFieldTheory(sys::ElectronicSystem, ne::Float64, μ::Float64;  regularization=1e-8)
-
-    # Create a single enlarged chemical cell that matches the full system size
-    # while preserving the system's linear site order.
-    new_cryst = resize_and_flatten_crystal(sys.crystal, sys.dims)
-
-    # Create a new system with dims (1,1,1). A clone happens in all cases.
-    sys = reshape_supercell_aux(sys, new_cryst, (1,1,1))
-    na = natoms(sys.crystal)
-    mean_fields = fill(zero(Vec2), 1, 1, 1, na)
-
-    # TODO Add options for the self consistency
-    return MeanFieldTheory(sys, ne, μ, mean_fields, regularization)
-end
