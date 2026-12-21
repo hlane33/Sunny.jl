@@ -71,12 +71,13 @@ end
 struct ElectronicPairCoupling <: AbstractPairCoupling
     isculled :: Bool # Bond directionality is used to avoid double counting
     bond     :: Bond
-    
-    hopping   :: Float64              # Constant shift
 
+    # Hopping matrix T[a, b] between orbital a of atom `bond.i` and orbital b
+    # of atom `bond.j`. The kinetic term is -Σ_ab T[a, b] c†_{ia} c_{jb} + h.c.
+    hopping  :: Matrix{ComplexF64}
 
-    function ElectronicPairCoupling(bond, hopping)
-        return new(bond_parity(bond), bond, hopping)
+    function ElectronicPairCoupling(bond, hopping::AbstractMatrix)
+        return new(bond_parity(bond), bond, Matrix{ComplexF64}(hopping))
     end
 end
 
@@ -89,13 +90,22 @@ mutable struct Interactions
 end
 
 mutable struct ElectronicInteractions
-    # Spin-resolved onsite potential (V_up, V_down)
-    onsite :: Vec2
-    # Hubbard U
-    hubbard :: Float64
+    # Number of orbitals on this atom
+    norb :: Int
+    # Spin-resolved onsite potential matrices (V_up, V_down), each norb × norb
+    onsite :: NTuple{2, Matrix{ComplexF64}}
+    # Kanamori interaction: intra-orbital U, inter-orbital U′, Hund's J, and
+    # pair hopping J′
+    U  :: Float64
+    Up :: Float64
+    J  :: Float64
+    Jp :: Float64
     # Pair couplings for every bond that starts at the given atom
     pair :: Vector{ElectronicPairCoupling}
 end
+
+# Onsite density matrices (ρ_up, ρ_down), with ρ_σ[a, b] = ⟨c†_{aσ} c_{bσ}⟩
+const SpinDensity = NTuple{2, Matrix{ComplexF64}}
 
 mutable struct ModelParam
     const label :: Symbol
@@ -176,7 +186,7 @@ mutable struct ElectronicSystem
 
     # Dynamical variables and buffers (dims × natoms)
     const extfield         :: Array{Vec3, 4}            # External B field
-    const mean_fields          :: Array{Vec2, 4}            # Expected dipoles
+    const mean_fields      :: Array{SpinDensity, 4}     # Onsite density matrices
 
     # Global data
     const rng              :: Random.Xoshiro

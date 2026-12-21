@@ -2,21 +2,24 @@
     RPA(mft::MeanFieldTheory; measure)
 
 Random phase approximation for the dynamical spin structure factor of the
-Hubbard model, about the self-consistent mean-field state `mft`. Intensities
-are calculated with [`intensities`](@ref) using the same syntax as
-[`SpinWaveTheory`](@ref). The `measure` is built on the original
-`ElectronicSystem`, e.g., with [`ssf_perp`](@ref) or [`ssf_trace`](@ref).
+multi-orbital Hubbard-Kanamori model, about the self-consistent Hartree-Fock
+state `mft`. Intensities are calculated with [`intensities`](@ref) using the
+same syntax as [`SpinWaveTheory`](@ref). The `measure` is built on the original
+`ElectronicSystem`, e.g., with [`ssf_perp`](@ref) or [`ssf_trace`](@ref). The
+spin of a site is summed over its orbitals.
 
 The mean-field state is collinear with moments along ``z``. Bare particle-hole
-bubbles ``χ_0`` are evaluated on the integration grid of `mft`, and dressed by
-the Hubbard interaction in two decoupled channels:
+bubbles ``χ_0`` of the onsite operators ``c^†_{iaσ} c_{ibσ'}`` are evaluated on
+the integration grid of `mft`, and dressed as ``χ = (1 - χ_0 Γ)^{-1} χ_0``. The
+vertex ``Γ`` is the derivative of the Hartree-Fock potential with respect to
+the densities, which makes the RPA consistent with the mean-field state (e.g.,
+Goldstone modes are gapless). Spin conservation decouples three sectors:
 
-  - Longitudinal: spin-resolved densities ``(n_↑, n_↓)``, with vertex ``U``
-    between opposite spins, ``χ = (1 - χ_0 V)^{-1} χ_0``. This yields
-    ``\\mathcal{S}^{zz}``.
-  - Transverse: spin flips ``S^±``, with vertex ``-U``, ``χ^{+-} = (1 + χ_0^{+-}
-    U)^{-1} χ_0^{+-}``. This yields ``\\mathcal{S}^{xx}``, ``\\mathcal{S}^{yy}``,
-    ``\\mathcal{S}^{xy}`` and, in an ordered state, the magnon modes.
+  - Longitudinal, ``σ' = σ``: yields ``\\mathcal{S}^{zz}``. For one orbital, the
+    vertex is ``U`` between opposite spins.
+  - Transverse, ``(σ, σ') = (↑, ↓)`` and ``(↓, ↑)``: yields
+    ``\\mathcal{S}^{xx}``, ``\\mathcal{S}^{yy}``, ``\\mathcal{S}^{xy}`` and, in
+    an ordered state, the magnon modes. For one orbital, the vertex is ``-U``.
 
 The structure factor follows from the fluctuation-dissipation theorem at the
 electronic temperature `mft.kT`. The normalization is per chemical cell, as
@@ -25,9 +28,43 @@ for [`SpinWaveTheory`](@ref).
 struct RPA
     mft     :: MeanFieldTheory
     measure :: MeasureSpec
-    μ       :: Float64              # Chemical potential, consistent with states below
-    Es      :: Array{Float64, 3}    # Energies [band, spin, k]
-    ψs      :: Array{ComplexF64, 4} # Bloch states [site, band, spin, k]
+    μ       :: Float64                 # Chemical potential, consistent with states below
+    Es      :: Array{Float64, 3}       # Energies [band, spin, k]
+    ψs      :: Array{ComplexF64, 4}    # Bloch states [orbital, band, spin, k]
+    ranges  :: Vector{UnitRange{Int}}  # Orbital indices of each site
+    pairidx :: Vector{Matrix{Int}}     # pairidx[i][a, b] indexes operator c†_{ia} c_{ib}
+    Γ       :: NamedTuple              # Vertices for sectors L (longitudinal), pm, mp
+    proj    :: Matrix{Float64}         # Sums orbital-diagonal operators of each site
+end
+
+# Indexing of the onsite operators c†_{ia} c_{ib}, one block of norb² per site
+function pair_indices(ints)
+    pairidx = Matrix{Int}[]
+    offset = 0
+    for int in ints
+        n = int.norb
+        push!(pairidx, offset .+ [(a - 1) * n + b for a in 1:n, b in 1:n])
+        offset += n^2
+    end
+    return pairidx, offset
+end
+
+# RPA vertex Γ[ν, μ] for operators O_ν = c†_γ c_α in spin sector (s1, s2) and
+# O_μ = c†_β c_δ in sector (t1, t2). The induced Hartree-Fock potential is
+# δΣ[α, γ] = Σ_βδ W[α, β, γ, δ] δ⟨c†_β c_δ⟩, which couples to c†_α c_γ = O_ν†.
+# Hence Γ[(γ, α), (β, δ)] = W[α, β, γ, δ].
+function rpa_vertex(ints, pairidx, M, (s1, s2), (t1, t2))
+    Γ = zeros(ComplexF64, M, M)
+    for (i, int) in enumerate(ints)
+        n = int.norb
+        W = hartree_fock_vertex(int)
+        so(a, s) = spin_orbital(a, s, n)
+        idx = pairidx[i]
+        for c in 1:n, a in 1:n, b in 1:n, d in 1:n
+            Γ[idx[c, a], idx[b, d]] = W[so(a, s2), so(b, t1), so(c, s1), so(d, t2)]
+        end
+    end
+    return Γ
 end
 
 function RPA(mft::MeanFieldTheory; measure::MeasureSpec)
@@ -36,11 +73,28 @@ function RPA(mft::MeanFieldTheory; measure::MeasureSpec)
     end
     eltype(measure.observables) == Vec3 || error("Measure must contain dipole observables.")
 
+    ints = interactions_homog(mft.sys)
+    ranges = orbital_ranges(ints)
+    pairidx, M = pair_indices(ints)
+
+    # Vertices of the three spin sectors. Longitudinal operators are ordered
+    # as (↑↑ block, ↓↓ block).
+    L = [rpa_vertex(ints, pairidx, M, (1, 1), (1, 1)) rpa_vertex(ints, pairidx, M, (1, 1), (2, 2));
+         rpa_vertex(ints, pairidx, M, (2, 2), (1, 1)) rpa_vertex(ints, pairidx, M, (2, 2), (2, 2))]
+    pm = rpa_vertex(ints, pairidx, M, (1, 2), (1, 2))
+    mp = rpa_vertex(ints, pairidx, M, (2, 1), (2, 1))
+
+    # Spin operators of site i sum the orbital-diagonal operators c†_{ia} c_{ia}
+    proj = zeros(length(ints), M)
+    for (i, int) in enumerate(ints), a in 1:int.norb
+        proj[i, pairidx[i][a, a]] = 1
+    end
+
     Es, ψs = bloch_states(mft.sys, mft.qs)
     # Recompute μ for the final mean fields, so that χ₀ is exactly consistent
     # with the self-consistency condition (required for Goldstone modes).
     μ = solve_chemical_potential(Es, mft.nelec, mft.kT)
-    return RPA(mft, measure, μ, Es, ψs)
+    return RPA(mft, measure, μ, Es, ψs, ranges, pairidx, (; L, pm, mp), proj)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", rpa::RPA)
@@ -51,14 +105,15 @@ end
 # Diagonalize the mean-field Hamiltonians at each wavevector in RLU of the
 # flattened cell
 function bloch_states(sys::ElectronicSystem, ks_reshaped)
-    Na = nsites(sys)
     ints = interactions_homog(sys)
-    n = vec(sys.mean_fields)
-    Hs = (zeros(ComplexF64, Na, Na), zeros(ComplexF64, Na, Na))
-    Es = zeros(Na, 2, length(ks_reshaped))
-    ψs = zeros(ComplexF64, Na, Na, 2, length(ks_reshaped))
+    ranges = orbital_ranges(ints)
+    No = last(last(ranges))
+    Σs = hartree_fock_potentials(ints, hartree_fock_vertex.(ints), vec(sys.mean_fields))
+    Hs = (zeros(ComplexF64, No, No), zeros(ComplexF64, No, No))
+    Es = zeros(No, 2, length(ks_reshaped))
+    ψs = zeros(ComplexF64, No, No, 2, length(ks_reshaped))
     for (ik, k) in enumerate(ks_reshaped)
-        mean_field_hamiltonians!(Hs..., ints, n, k)
+        mean_field_hamiltonians!(Hs..., ints, ranges, Σs, k)
         for s in 1:2
             F = eigen!(Hermitian(Hs[s]))
             Es[:, s, ik] .= F.values
@@ -69,72 +124,77 @@ function bloch_states(sys::ElectronicSystem, ks_reshaped)
 end
 
 # Particle-hole pairs for the bubble χ₀(q, ω) = (1/Nk) Σₚ wₚ vₚ vₚ† / (ω - Δₚ + iη)
-# associated with operators Σ_k c†_{k,i,s1} c_{k+q,i,s2} on each site i.
+# associated with the onsite operators Σ_k c†_{k,ia,s1} c_{k+q,ib,s2}, indexed
+# by `rpa.pairidx`.
 function particle_hole_pairs(rpa::RPA, Es_kq, ψs_kq, s1, s2)
-    (; μ, Es, ψs) = rpa
+    (; μ, Es, ψs, ranges, pairidx) = rpa
     kT = rpa.mft.kT
-    Na, _, _, Nk = size(ψs)
-    V = zeros(ComplexF64, Na, Nk * Na^2)
-    ws = zeros(Float64, Nk * Na^2)
-    Δs = zeros(Float64, Nk * Na^2)
+    No, _, _, Nk = size(ψs)
+    M = size(rpa.proj, 2)
+    V = zeros(ComplexF64, M, Nk * No^2)
+    ws = zeros(Float64, Nk * No^2)
+    Δs = zeros(Float64, Nk * No^2)
     P = 0
-    @inbounds for ik in 1:Nk, a in 1:Na, b in 1:Na
-        w = fermi(Es[a, s1, ik], μ, kT) - fermi(Es_kq[b, s2, ik], μ, kT)
+    @inbounds for ik in 1:Nk, n in 1:No, m in 1:No
+        w = fermi(Es[n, s1, ik], μ, kT) - fermi(Es_kq[m, s2, ik], μ, kT)
         abs(w) < 1e-14 && continue
         P += 1
-        for i in 1:Na
-            V[i, P] = conj(ψs[i, a, s1, ik]) * ψs_kq[i, b, s2, ik]
+        for (i, r) in enumerate(ranges), (a, ra) in enumerate(r), (b, rb) in enumerate(r)
+            V[pairidx[i][a, b], P] = conj(ψs[ra, n, s1, ik]) * ψs_kq[rb, m, s2, ik]
         end
         ws[P] = w
-        Δs[P] = Es_kq[b, s2, ik] - Es[a, s1, ik]
+        Δs[P] = Es_kq[m, s2, ik] - Es[n, s1, ik]
     end
-    return (; V=V[:, 1:P], ws=resize!(ws, P), Δs=resize!(Δs, P), Nk)
+    V = V[:, 1:P]
+    return (; V, Vc=similar(V), ws=resize!(ws, P), Δs=resize!(Δs, P), Nk)
 end
 
-# Accumulate χ₀(ω) in place. The number of sites Na is typically small, while
-# the number of pairs P is large, so loop over pairs without allocation.
+# Accumulate χ₀(ω) = V diag(c) V† / Nk in place, with cₚ = wₚ / (ω - Δₚ + iη).
+# The number of operators M is small and the number of pairs P large, so the
+# cost is dominated by one BLAS matrix product of size M × P × M.
 function bare_susceptibility!(χ0, pairs, ω, η)
-    (; V, ws, Δs, Nk) = pairs
-    Na = size(V, 1)
-    fill!(χ0, 0)
+    (; V, Vc, ws, Δs, Nk) = pairs
+    M = size(V, 1)
     @inbounds for p in eachindex(ws)
         c = ws[p] / (ω - Δs[p] + im * η)
-        for j in 1:Na
-            cv = c * conj(V[j, p])
-            for i in 1:Na
-                χ0[i, j] += V[i, p] * cv
-            end
+        for i in 1:M
+            Vc[i, p] = V[i, p] * c
         end
     end
-    χ0 ./= Nk
+    mul!(χ0, Vc, V', 1 / Nk, false)
     return χ0
 end
 
 # Sublattice-resolved, RPA-dressed 3×3 spin susceptibility χ^{αβ}_{ij}
-function rpa_susceptibility!(χ, pairs, Us, ω, η)
-    Na = length(Us)
+function rpa_susceptibility!(χ, pairs, Γ, proj, ω, η)
+    M = size(proj, 2)
     (pairs_uu, pairs_dd, pairs_ud, pairs_du) = pairs
-    u, d = 1:Na, Na+1:2Na
+    u, d = 1:M, M+1:2M
 
-    # Longitudinal channel in basis (i↑, i↓). Interaction couples opposite spins.
-    χ0L = zeros(ComplexF64, 2Na, 2Na)
+    # Longitudinal sector: operators c†_{a↑} c_{b↑} and c†_{a↓} c_{b↓}
+    χ0L = zeros(ComplexF64, 2M, 2M)
     bare_susceptibility!(view(χ0L, u, u), pairs_uu, ω, η)
     bare_susceptibility!(view(χ0L, d, d), pairs_dd, ω, η)
-    VL = [zeros(Na, Na) Diagonal(Us); Diagonal(Us) zeros(Na, Na)]
-    χL = (I - χ0L * VL) \ χ0L
+    χL = (I - χ0L * Γ.L) \ χ0L
 
-    # Transverse channels: S⁺ = c†↑ c↓ and S⁻ = c†↓ c↑, with vertex -U
-    χ0pm = bare_susceptibility!(zeros(ComplexF64, Na, Na), pairs_ud, ω, η)
-    χ0mp = bare_susceptibility!(zeros(ComplexF64, Na, Na), pairs_du, ω, η)
-    χpm = (I + χ0pm * Diagonal(Us)) \ χ0pm
-    χmp = (I + χ0mp * Diagonal(Us)) \ χ0mp
+    # Transverse sectors: c†_{a↑} c_{b↓} (summing to S⁺) and c†_{a↓} c_{b↑} (S⁻)
+    χ0pm = bare_susceptibility!(zeros(ComplexF64, M, M), pairs_ud, ω, η)
+    χ0mp = bare_susceptibility!(zeros(ComplexF64, M, M), pairs_du, ω, η)
+    χpm = proj * ((I - χ0pm * Γ.pm) \ χ0pm) * proj'
+    χmp = proj * ((I - χ0mp * Γ.mp) \ χ0mp) * proj'
+
+    # Site-resolved n↑ and n↓ correlations
+    χuu = proj * χL[u, u] * proj'
+    χdd = proj * χL[d, d] * proj'
+    χud = proj * χL[u, d] * proj'
+    χdu = proj * χL[d, u] * proj'
 
     fill!(χ, 0)
     @. χ[1, 1, :, :] = (χpm + χmp) / 4
     @. χ[2, 2, :, :] = (χpm + χmp) / 4
     @. χ[1, 2, :, :] = (χmp - χpm) / 4im
     @. χ[2, 1, :, :] = (χpm - χmp) / 4im
-    @. χ[3, 3, :, :] = (χL[u, u] + χL[d, d] - χL[u, d] - χL[d, u]) / 4
+    @. χ[3, 3, :, :] = (χuu + χdd - χud - χdu) / 4
     return χ
 end
 
@@ -150,8 +210,8 @@ end
 damping(ω, η) = η * abs(tanh(ω / η))
 
 # Structure factor matrix for the observables at a single energy ω ≠ 0
-function rpa_structure_factor!(Sobs, χ, A, pairs, Us, ω, η, kT, Ncells)
-    rpa_susceptibility!(χ, pairs, Us, ω, damping(ω, η))
+function rpa_structure_factor!(Sobs, χ, A, pairs, rpa::RPA, ω, η, kT, Ncells)
+    rpa_susceptibility!(χ, pairs, rpa.Γ, rpa.proj, ω, damping(ω, η))
     Na = size(χ, 3)
     Nobs = size(A, 1)
 
@@ -169,20 +229,30 @@ function rpa_structure_factor!(Sobs, χ, A, pairs, Us, ω, η, kT, Ncells)
     return Sobs
 end
 
-function intensities(rpa::RPA, qpts; energies, kernel::AbstractBroadening)
-    qpts = convert(AbstractQPoints, qpts)
-    data = zeros(eltype(rpa.measure), length(energies), size(qpts.qs)...)
-    return intensities!(data, rpa, qpts; energies, kernel)
+# Points per reciprocal lattice vector of the mean-field k-grid, along each axis
+# of the flattened cell. Axes without hopping carry only k = 0 and return 0: the
+# bands do not disperse there, so any q is equivalent to a grid point.
+function k_grid_divisions(mft::MeanFieldTheory)
+    return ntuple(3) do α
+        n = length(unique(round(k[α]; digits=12) for k in mft.qs))
+        n == 1 ? 0 : n
+    end
 end
 
-function intensities!(data, rpa::RPA, qpts; energies, kernel::AbstractBroadening)
-    qpts = convert(AbstractQPoints, qpts)
-    @assert size(data) == (length(energies), size(qpts.qs)...)
-    if !(kernel isa Broadening && kernel.name == "Lorentzian")
-        error("RPA requires `kernel = lorentzian(; fwhm)`. Its width sets the iη broadening of all excitations.")
+# Whether k + q maps the k-grid onto itself. Off-grid q breaks the exact
+# cancellation between χ₀ and the mean-field exchange splitting that keeps
+# Goldstone modes gapless, so soft modes acquire spurious, possibly negative,
+# weight at small q.
+function on_k_grid(q_reshaped, divisions; atol=1e-6)
+    return all(1:3) do α
+        n = divisions[α]
+        iszero(n) || abs(q_reshaped[α] * n - round(q_reshaped[α] * n)) < atol
     end
-    η = kernel.fwhm / 2
+end
 
+# Intensities at the q points with indices `iqs`. Returns the extremes of the
+# diagonal S^{μμ} (to detect instability) and the number of off-grid q.
+function rpa_intensities_chunk!(data, rpa::RPA, qpts, iqs, energies, η, divisions)
     (; mft, measure) = rpa
     sys = mft.sys
     kT = mft.kT
@@ -190,7 +260,6 @@ function intensities!(data, rpa::RPA, qpts; energies, kernel::AbstractBroadening
     rs_global = global_positions(sys)
     Na = nsites(sys)
     Ncells = Na / natoms(cryst)
-    Us = [int.hubbard for int in interactions_homog(sys)]
     sites = CartesianIndices(size(mft.mean_fields))
 
     Nobs = num_observables(measure)
@@ -200,11 +269,14 @@ function intensities!(data, rpa::RPA, qpts; energies, kernel::AbstractBroadening
     Sobs = zeros(ComplexF64, Nobs, Nobs)
     Stmp = zeros(ComplexF64, Nobs, Nobs)
     δ = 1e-3 * min(kT, η) # Regularization scale near ω = 0
-    Smin = Smax = 0.0     # Extremes of the diagonal S^{μμ}, used to detect instability
+    Smin = Smax = 0.0
+    noffgrid = 0
 
-    for (iq, q) in pairs(qpts.qs)
+    for iq in iqs
+        q = qpts.qs[iq]
         q_global = cryst.recipvecs * q
         q_reshaped = to_reshaped_rlu(sys, q)
+        noffgrid += !on_k_grid(q_reshaped, divisions)
 
         for i in 1:Na, μ in 1:Nobs
             ff = get_swt_formfactor(measure, μ, i)
@@ -223,17 +295,20 @@ function intensities!(data, rpa::RPA, qpts; energies, kernel::AbstractBroadening
                 # At ω = 0 the thermal factor diverges as kT/ω while χ''
                 # vanishes linearly. Their product is smooth, so average
                 # symmetric evaluations rather than amplify roundoff.
-                rpa_structure_factor!(Sobs, χ, A, pairs, Us, δ, η, kT, Ncells)
+                rpa_structure_factor!(Sobs, χ, A, pairs, rpa, δ, η, kT, Ncells)
                 Stmp .= Sobs
-                rpa_structure_factor!(Sobs, χ, A, pairs, Us, -δ, η, kT, Ncells)
+                rpa_structure_factor!(Sobs, χ, A, pairs, rpa, -δ, η, kT, Ncells)
                 Sobs .= (Sobs .+ Stmp) ./ 2
             else
-                rpa_structure_factor!(Sobs, χ, A, pairs, Us, ω, η, kT, Ncells)
+                rpa_structure_factor!(Sobs, χ, A, pairs, rpa, ω, η, kT, Ncells)
             end
 
-            for μ in 1:Nobs
-                Smin = min(Smin, real(Sobs[μ, μ]))
-                Smax = max(Smax, real(Sobs[μ, μ]))
+            # Skip ω = 0, where a Goldstone pole at q = 0 makes S ill-defined
+            if abs(ω) >= δ
+                for μ in 1:Nobs
+                    Smin = min(Smin, real(Sobs[μ, μ]))
+                    Smax = max(Smax, real(Sobs[μ, μ]))
+                end
             end
 
             map!(corrbuf, measure.corr_pairs) do (μ, ν)
@@ -242,13 +317,62 @@ function intensities!(data, rpa::RPA, qpts; energies, kernel::AbstractBroadening
             data[iω, iq] = measure.combiner(q_global, corrbuf)
         end
     end
+    return (Smin, Smax, noffgrid)
+end
+
+function intensities(rpa::RPA, qpts; energies, kernel::AbstractBroadening)
+    qpts = convert(AbstractQPoints, qpts)
+    data = zeros(eltype(rpa.measure), length(energies), size(qpts.qs)...)
+    return intensities!(data, rpa, qpts; energies, kernel)
+end
+
+function intensities!(data, rpa::RPA, qpts; energies, kernel::AbstractBroadening)
+    qpts = convert(AbstractQPoints, qpts)
+    @assert size(data) == (length(energies), size(qpts.qs)...)
+    if !(kernel isa Broadening && kernel.name == "Lorentzian")
+        error("RPA requires `kernel = lorentzian(; fwhm)`. Its width sets the iη broadening of all excitations.")
+    end
+    η = kernel.fwhm / 2
+    cryst = orig_crystal(rpa.mft.sys)
+    divisions = k_grid_divisions(rpa.mft)
+
+    # Distribute q points over Julia threads, each with its own buffers. BLAS
+    # runs single-threaded meanwhile, to avoid oversubscribing the cores.
+    iqs = vec(collect(CartesianIndices(qpts.qs)))
+    nchunks = min(Threads.nthreads(), length(iqs))
+    chunks = [iqs[c:nchunks:end] for c in 1:nchunks]
+    blas_threads = BLAS.get_num_threads()
+    nchunks > 1 && BLAS.set_num_threads(1)
+    stats = try
+        tasks = map(chunks) do chunk
+            Threads.@spawn rpa_intensities_chunk!(data, rpa, qpts, chunk, energies, η, divisions)
+        end
+        fetch.(tasks)
+    finally
+        nchunks > 1 && BLAS.set_num_threads(blas_threads)
+    end
+    Smin = minimum(first, stats; init=0.0)
+    Smax = maximum(x -> x[2], stats; init=0.0)
+    noffgrid = sum(last, stats; init=0)
+
+    if noffgrid > 0
+        spacing = join((iszero(n) ? "any" : "1/$n" for n in divisions), ", ")
+        @warn "$noffgrid of $(length(qpts.qs)) q points are not on the mean-field k-grid \
+               (spacing $spacing in RLU of the cell used by the mean field). Off-grid q gives \
+               discretization errors that are largest for soft modes at small q, and can \
+               produce negative intensities. Use q at multiples of the grid spacing, or a \
+               smaller `dq`."
+    end
 
     # A stable state has S^{μμ}(q, ω) ≥ 0. Large negative values signal that
     # the mean-field state is not a local minimum, e.g. 1 + U χ₀(q, 0) < 0.
     if Smin < -1e-3 * Smax
-        @warn "RPA intensities are negative (min $(round(Smin; sigdigits=3)) vs max $(round(Smax; sigdigits=3))). \
-               The mean-field state is likely unstable to spin fluctuations; try other parameters \
-               or a different mean-field solution."
+        cause = noffgrid > 0 ?
+            "Some q points are off the k-grid (see above), which can cause this; check with \
+             on-grid q or a smaller `dq` before concluding the state is unstable." :
+            "The mean-field state is likely unstable to spin fluctuations; try other parameters \
+             or a different mean-field solution."
+        @warn "RPA intensities are negative (min $(round(Smin; sigdigits=3)) vs max $(round(Smax; sigdigits=3))). $cause"
     end
 
     return Intensities(cryst, qpts, collect(Float64, energies), data)

@@ -181,6 +181,12 @@ end
         @test d[1] ≈ exp(-0.3/kT) * d[6] rtol=1e-6
     end
 
+    # q off the k-grid (spacing 1/500 along the chain) warns. The chain has no
+    # hopping along y or z, so any q component there is on the grid.
+    rpa = RPA(mft; measure=ssf_custom((q, s) -> real(s[3, 3]), sys))
+    @test_logs intensities(rpa, [[0.1, 0.37, 0.2]]; energies=[0.1], kernel)
+    @test_logs (:warn, r"1 of 2 q points are not on the mean-field k-grid") intensities(rpa, [[0.1, 0, 0], [0.1003, 0, 0]]; energies=[0.1], kernel)
+
     # A fully polarized chain at U = 6 has negative spin stiffness, so RPA must warn.
     sys = ElectronicSystem(cryst; seed=0)
     set_hopping!(sys, 1, Bond(1, 1, [1, 0, 0]))
@@ -201,9 +207,385 @@ end
     rpa = RPA(mft; measure=ssf_trace(sys))
     energies = [0.5, 1.0]
     kernel = lorentzian(fwhm=0.2)
-    grid = q_space_grid(cryst, [1, 0, 0], range(0, 0.5, 3), [0, 1, 0], range(0, 0.5, 4))
+    grid = q_space_grid(cryst, [1, 0, 0], range(0, 0.5, 3), [0, 1, 0], range(0, 0.45, 4))
     res = intensities(rpa, grid; energies, kernel)
     @test size(res.data) == (2, 3, 4)
     ref = intensities(rpa, vec(grid.qs); energies, kernel)
     @test vec(res.data) ≈ vec(ref.data)
+end
+
+@testitem "Kanamori interaction tensor" begin
+    using LinearAlgebra
+
+    # Exact two-electron spectrum of one atom with two orbitals. Jordan-Wigner
+    # fermions on the four spin-orbitals, indexed as Sunny.spin_orbital.
+    function two_electron_spectrum(U, Up, J, Jp)
+        V = Sunny.kanamori_tensor(2, U, Up, J, Jp)
+        n = 4
+        a = [0 1; 0 0]; Z = Diagonal([1, -1]); Id = Matrix(I, 2, 2)
+        c = [kron([k < j ? Z : k == j ? a : Id for k in 1:n]...) for j in 1:n]
+        H = zeros(2^n, 2^n)
+        for α in 1:n, β in 1:n, γ in 1:n, δ in 1:n
+            iszero(V[α, β, γ, δ]) && continue
+            H += V[α, β, γ, δ] / 2 * c[α]' * c[β]' * c[δ] * c[γ]
+        end
+        N = sum(cj' * cj for cj in c)
+        two = findall(≈(2), diag(N))
+        return sort(eigvals(Hermitian(H[two, two])))
+    end
+
+    # General Kanamori: triplet U′-J, inter-orbital singlet U′+J, and
+    # intra-orbital pairs U ± J′
+    U, Up, J, Jp = 4.0, 2.5, 0.7, 0.5
+    @test two_electron_spectrum(U, Up, J, Jp) ≈ sort([Up-J, Up-J, Up-J, Up+J, U-Jp, U+Jp])
+
+    # Rotationally invariant case: U-3J (×3), U-J (×2), U+J
+    U, J = 4.0, 0.7
+    @test two_electron_spectrum(U, U-2J, J, J) ≈ [U-3J, U-3J, U-3J, U-J, U-J, U+J]
+
+    # Hartree-Fock potential for orbital-diagonal densities:
+    # Σ_{a↑} = U n_{a↓} + U′ n_{b↓} + (U′-J) n_{b↑}, b ≠ a
+    cryst = Crystal(lattice_vectors(1, 1, 10, 90, 90, 90), [[0, 0, 0]])
+    sys = ElectronicSystem(cryst; orbitals=2)
+    set_kanamori!(sys, 1; U, J=0.7, Up=2.5, Jp=0.5)
+    ints = Sunny.interactions_homog(sys)
+    nup, ndn = [0.3, 0.6], [0.2, 0.1]
+    ρ = (ComplexF64.(diagm(nup)), ComplexF64.(diagm(ndn)))
+    Σup, Σdn = only(Sunny.hartree_fock_potentials(ints, Sunny.hartree_fock_vertex.(ints), [ρ]))
+    J, Up = 0.7, 2.5
+    @test diag(Σup) ≈ [U*ndn[1] + Up*ndn[2] + (Up-J)*nup[2], U*ndn[2] + Up*ndn[1] + (Up-J)*nup[1]]
+    @test diag(Σdn) ≈ [U*nup[1] + Up*nup[2] + (Up-J)*ndn[2], U*nup[2] + Up*nup[1] + (Up-J)*ndn[1]]
+    @test norm(Σup - Diagonal(Σup)) < 1e-14
+end
+
+@testitem "Multi-orbital mean field" begin
+    using LinearAlgebra
+
+    # Two decoupled orbitals on one atom are equivalent to two atoms without
+    # hopping between them.
+    latvecs = lattice_vectors(1, 2, 10, 90, 90, 90)
+    sys_orb = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]]); orbitals=2)
+    set_hopping!(sys_orb, Diagonal([1.0, 0.6]), Bond(1, 1, [1, 0, 0]))
+    set_onsite_potential!(sys_orb, Diagonal([0.0, 0.3]), 1)
+    set_hubbard!(sys_orb, 2.0, 1)
+
+    sys_at = ElectronicSystem(Crystal(latvecs, [[0, 0, 0], [0, 0, 1/2]], 1))
+    set_hopping!(sys_at, 1.0, Bond(1, 1, [1, 0, 0]))
+    set_hopping!(sys_at, 0.6, Bond(2, 2, [1, 0, 0]))
+    set_onsite_potential!(sys_at, 0.3, 2)
+    set_hubbard!(sys_at, 2.0, 1)
+    set_hubbard!(sys_at, 2.0, 2)
+
+    opts = (; electrons_per_cell=1.2, kT=0.05, dq=0.005, init=:uniform)
+    mft_orb = MeanFieldTheory(sys_orb; opts...)
+    mft_at = MeanFieldTheory(sys_at; opts...)
+    @test mft_orb.μ ≈ mft_at.μ atol=1e-8
+    ρup, ρdn = only(mft_orb.densities)
+    @test real(diag(ρup)) ≈ [mft_at.mean_fields[1][1], mft_at.mean_fields[2][1]] atol=1e-8
+    @test sum(only(mft_orb.mean_fields)) ≈ 1.2
+    qs = [[0.1, 0, 0], [0.37, 0, 0]]
+    @test dispersion(mft_orb, qs).up ≈ dispersion(mft_at, qs).up atol=1e-8
+
+    # Hund's coupling drives ferromagnetism. For two degenerate orbitals, the
+    # exchange splitting is (U + J) m, so U + J replaces U in the Stoner
+    # criterion of the chain at quarter filling per orbital (U_c ≈ 4.44).
+    function magnetizations(U, J)
+        sys = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]]); orbitals=2)
+        set_hopping!(sys, 1.0, Bond(1, 1, [1, 0, 0]))
+        set_kanamori!(sys, 1; U, J)
+        set_mean_field!(sys, ([0.4, 0.4], [0.1, 0.1]), (1, 1, 1, 1))
+        mft = MeanFieldTheory(sys; filling=1.0, kT=0.05, dq=0.002, init=:system)
+        ρup, ρdn = only(mft.densities)
+        return real(diag(ρup) - diag(ρdn))
+    end
+    @test all(m -> abs(m) < 1e-6, magnetizations(4.0, 0.0))
+    m = magnetizations(4.0, 1.0)
+    @test all(>(0.2), m)
+
+    # Hopping matrices on a bond reversed by symmetry must be Hermitian
+    cryst = Crystal(latvecs, [[0, 0, 0]])
+    T = [1.0 0.3; -0.2 0.5]
+    @test_throws "must be Hermitian" set_hopping!(ElectronicSystem(cryst; orbitals=2), T, Bond(1, 1, [1, 0, 0]))
+
+    # Without symmetry, any matrix is allowed, and the reverse hop is T†
+    sys = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]], 1); orbitals=2)
+    set_hopping!(sys, T, Bond(1, 1, [1, 0, 0]))
+    mft = MeanFieldTheory(sys; filling=1.0, kT=0.1, dq=0.05, init=:uniform)
+    k = 0.23
+    Hup, _ = Sunny.mean_field_hamiltonians(mft, [k, 0, 0])
+    @test Hup ≈ -T * cis(2π*k) - T' * cis(-2π*k)
+end
+
+@testitem "Multi-orbital RPA" begin
+    using LinearAlgebra
+    latvecs = lattice_vectors(1, 2, 10, 90, 90, 90)
+
+    # Two decoupled orbitals on one atom give the same spectrum as two atoms
+    # without hopping between them. The atoms are offset along c, so phases
+    # agree for in-plane q.
+    sys_orb = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]]); orbitals=2)
+    set_hopping!(sys_orb, Diagonal([1.0, 0.6]), Bond(1, 1, [1, 0, 0]))
+    set_onsite_potential!(sys_orb, Diagonal([0.0, 0.3]), 1)
+    set_hubbard!(sys_orb, 2.0, 1)
+
+    sys_at = ElectronicSystem(Crystal(latvecs, [[0, 0, 0], [0, 0, 1/2]], 1))
+    set_hopping!(sys_at, 1.0, Bond(1, 1, [1, 0, 0]))
+    set_hopping!(sys_at, 0.6, Bond(2, 2, [1, 0, 0]))
+    set_onsite_potential!(sys_at, 0.3, 2)
+    set_hubbard!(sys_at, 2.0, 1)
+    set_hubbard!(sys_at, 2.0, 2)
+
+    opts = (; electrons_per_cell=1.2, kT=0.05, dq=0.01, init=:uniform)
+    qs = [[0.1, 0, 0], [0.37, 0, 0]]
+    energies = [0.2, 0.7, 1.5]
+    kernel = lorentzian(fwhm=0.1)
+    res_orb = intensities(RPA(MeanFieldTheory(sys_orb; opts...); measure=ssf_trace(sys_orb)), qs; energies, kernel)
+    res_at = intensities(RPA(MeanFieldTheory(sys_at; opts...); measure=ssf_trace(sys_at)), qs; energies, kernel)
+    @test res_orb.data ≈ res_at.data rtol=1e-8
+
+    # Hund's ferromagnet with hybridized orbitals, in a Zeeman field h. By
+    # Larmor's theorem, the uniform S⁺ mode sits exactly at ω = h, and S⁻ at -h.
+    # This requires the RPA vertex to be consistent with Hartree-Fock.
+    h = 0.3
+    sys = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]]); orbitals=2, seed=0)
+    set_hopping!(sys, [1.0 0.2; 0.2 0.6], Bond(1, 1, [1, 0, 0]))
+    ε = Diagonal([0.0, 0.3])
+    set_onsite_potential!(sys, (ε - h/2*I, ε + h/2*I), 1)
+    set_kanamori!(sys, 1; U=4.0, J=0.7)
+    set_mean_field!(sys, ([0.4, 0.3], [0.2, 0.1]), (1, 1, 1, 1))
+    mft = MeanFieldTheory(sys; filling=1.0, kT=0.05, dq=0.002, init=:system, tol=1e-12, maxiters=5000)
+    rpa = RPA(mft; measure=ssf_trace(sys))
+    M = size(rpa.proj, 2)
+    smallest_sv(s1, s2, Γ, ω) = begin
+        pairs = Sunny.particle_hole_pairs(rpa, rpa.Es, rpa.ψs, s1, s2)
+        χ0 = Sunny.bare_susceptibility!(zeros(ComplexF64, M, M), pairs, ω, 0.0)
+        minimum(svdvals(I - χ0 * Γ))
+    end
+    @test smallest_sv(1, 2, rpa.Γ.pm, h) < 1e-9
+    @test smallest_sv(2, 1, rpa.Γ.mp, -h) < 1e-9
+    @test smallest_sv(1, 2, rpa.Γ.pm, 0.0) > 0.05
+
+    # Without the field, the magnon is a gapless Goldstone mode with quadratic
+    # dispersion, and the spectrum is non-negative. (At smaller U and J, e.g.
+    # U = 4 and J = 1, the ferromagnet is unstable and RPA intensities are
+    # negative.)
+    sys = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]]); orbitals=2, seed=0)
+    set_hopping!(sys, [1.0 0.2; 0.2 0.6], Bond(1, 1, [1, 0, 0]))
+    set_onsite_potential!(sys, ε, 1)
+    set_kanamori!(sys, 1; U=8.0, J=2.0)
+    set_mean_field!(sys, ([0.4, 0.3], [0.2, 0.1]), (1, 1, 1, 1))
+    mft = MeanFieldTheory(sys; filling=1.0, kT=0.05, dq=0.002, init=:system)
+    rpa = RPA(mft; measure=ssf_custom((q, s) -> real(s[1, 1] + s[2, 2]), sys))
+    energies = range(0.002, 0.15, 300)
+    res = intensities(rpa, [[0.05, 0, 0], [0.1, 0, 0]]; energies, kernel=lorentzian(fwhm=0.004))
+    @test minimum(res.data) > -1e-8
+    ω1, ω2 = energies[argmax(res.data[:, 1])], energies[argmax(res.data[:, 2])]
+    @test ω2 / ω1 ≈ 4 rtol=0.1
+end
+
+@testitem "Slater-Koster hoppings" begin
+    using LinearAlgebra
+
+    # Matrix elements against entries of the Slater-Koster table, for a
+    # random bond direction with direction cosines (l, m, n)
+    ps = (; Vssσ=-0.7, Vspσ=0.9, Vppσ=1.1, Vppπ=-0.4, Vsdσ=-0.5, Vpdσ=-0.8, Vpdπ=0.3, Vddσ=-1.2, Vddπ=0.6, Vddδ=-0.1)
+    r = [0.3, -1.1, 0.7]
+    l, m, n = normalize(r)
+    E = Sunny.slater_koster_matrix([:s, :p, :d], [:s, :p, :d], r, ps)
+    s, x, y, z, z2, xz, yz, xy, x2y2 = 1:9
+    @test E[s, s] ≈ ps.Vssσ
+    @test E[s, x] ≈ l * ps.Vspσ
+    @test E[x, x] ≈ l^2 * ps.Vppσ + (1 - l^2) * ps.Vppπ
+    @test E[x, y] ≈ l * m * (ps.Vppσ - ps.Vppπ)
+    @test E[s, xy] ≈ √3 * l * m * ps.Vsdσ
+    @test E[x, xy] ≈ √3 * l^2 * m * ps.Vpdσ + m * (1 - 2l^2) * ps.Vpdπ
+    @test E[x, x2y2] ≈ (√3/2) * l * (l^2 - m^2) * ps.Vpdσ + l * (1 - l^2 + m^2) * ps.Vpdπ
+    @test E[z, z2] ≈ n * (n^2 - (l^2 + m^2)/2) * ps.Vpdσ + √3 * n * (l^2 + m^2) * ps.Vpdπ
+    @test E[xy, xy] ≈ 3l^2*m^2 * ps.Vddσ + (l^2 + m^2 - 4l^2*m^2) * ps.Vddπ + (n^2 + l^2*m^2) * ps.Vddδ
+    @test E[xy, yz] ≈ 3l*m^2*n * ps.Vddσ + l*n*(1 - 4m^2) * ps.Vddπ + l*n*(m^2 - 1) * ps.Vddδ
+    @test E[z2, z2] ≈ (n^2 - (l^2 + m^2)/2)^2 * ps.Vddσ + 3n^2*(l^2 + m^2) * ps.Vddπ + (3/4)*(l^2 + m^2)^2 * ps.Vddδ
+    @test E[x2y2, x2y2] ≈ (3/4)*(l^2 - m^2)^2 * ps.Vddσ + (l^2 + m^2 - (l^2 - m^2)^2) * ps.Vddπ + (n^2 + (l^2 - m^2)^2/4) * ps.Vddδ
+
+    # Hermiticity: the reversed bond, with shells swapped, carries E†
+    E12 = Sunny.slater_koster_matrix([:s, :p], [:d], r, ps)
+    E21 = Sunny.slater_koster_matrix([:d], [:s, :p], -r, ps)
+    @test E21 ≈ E12'
+
+    # Symmetry propagation in a triangular crystal matches setting each bond
+    # explicitly in space group 1
+    latvecs = lattice_vectors(1, 1, 10, 90, 90, 120)
+    bands(sys, k) = eigvals(Hermitian(first(Sunny.mean_field_hamiltonians(sys, Sunny.Vec3(k)))))
+    sk = (; Vddσ=-1.2, Vddπ=0.6, Vddδ=-0.1)
+    sys1 = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]]); orbitals=5)
+    set_slater_koster!(sys1, Bond(1, 1, [1, 0, 0]); shells=:d, sk...)
+    sys2 = ElectronicSystem(Crystal(latvecs, [[0, 0, 0]], 1); orbitals=5)
+    for b in ([1, 0, 0], [0, 1, 0], [1, 1, 0])
+        set_slater_koster!(sys2, Bond(1, 1, b); shells=:d, sk...)
+    end
+    for k in ([0.1, 0.27, 0], [1/3, 1/3, 0], [0.5, 0.1, 0.3])
+        @test bands(sys1, k) ≈ bands(sys2, k)
+    end
+    @test_throws "Unknown Slater-Koster parameter" set_slater_koster!(sys1, Bond(1, 1, [1, 0, 0]); shells=:d, Vddx=1)
+    @test_throws "give 3 orbitals" set_slater_koster!(sys1, Bond(1, 1, [1, 0, 0]); shells=:p, Vppσ=1)
+
+    # A flat list of shells applies to every atom; the error suggests the
+    # per-atom form
+    cuo2 = Crystal(lattice_vectors(1, 1, 10, 90, 90, 90), [[0, 0, 0], [1/2, 0, 0], [0, 1/2, 0]])
+    sys3 = ElectronicSystem(cuo2; orbitals=[5, 3, 3])
+    @test_throws "use [[:d], [:p], [:p]]" set_slater_koster!(sys3, Bond(1, 2, [0, 0, 0]); shells=[:d, :p, :p], Vpdσ=1)
+    set_slater_koster!(sys3, Bond(1, 2, [0, 0, 0]); shells=[[:d], [:p], [:p]], Vpdσ=1)
+    @test length(Sunny.interactions_homog(sys3)[1].pair) == 4
+end
+
+@testitem "Crystal field" begin
+    using LinearAlgebra
+    onsite(sys, j) = real(Sunny.interactions_homog(sys)[j].onsite[1])
+
+    # Square lattice with p orbitals at the edge centers (1/2, 0, 0) and
+    # (0, 1/2, 0), related by a C4 rotation that swaps px and py
+    latvecs = lattice_vectors(1, 1, 2, 90, 90, 90)
+    cryst = Crystal(latvecs, [[1/2, 0, 0]], 123)
+    @test cryst.positions ≈ [[1/2, 0, 0], [0, 1/2, 0]]
+    sys = ElectronicSystem(cryst; orbitals=3)
+    set_crystal_field!(sys, 1, Diagonal([1.0, 2.0, 3.0]); shells=:p)
+    @test onsite(sys, 1) ≈ Diagonal([1, 2, 3])
+    @test onsite(sys, 2) ≈ Diagonal([2, 1, 3])
+
+    # A px-py mixing term breaks the y → -y mirror of the site
+    @test_throws "breaks its site symmetry" set_crystal_field!(sys, 1, [1.0 0.5 0; 0.5 2 0; 0 0 3]; shells=:p)
+
+    # Local frame rotated by 90° about z: local x is global y
+    F = [0 -1 0; 1 0 0; 0 0 1]
+    set_crystal_field!(sys, 1, Diagonal([1.0, 2.0, 3.0]); shells=:p, frame=F)
+    @test onsite(sys, 1) ≈ Diagonal([2, 1, 3])
+
+    # Symmetric crystal with one call each agrees with space group 1, where
+    # every bond and atom is set explicitly
+    sk = (; Vppσ=0.8, Vppπ=-0.3)
+    set_crystal_field!(sys, 1, Diagonal([1.0, 2.0, 3.0]); shells=:p)
+    set_slater_koster!(sys, Bond(1, 2, [0, 0, 0]); shells=:p, sk...)
+    sys1 = ElectronicSystem(Crystal(latvecs, [[1/2, 0, 0], [0, 1/2, 0]], 1); orbitals=3)
+    set_onsite_potential!(sys1, Diagonal([1.0, 2.0, 3.0]), 1)
+    set_onsite_potential!(sys1, Diagonal([2.0, 1.0, 3.0]), 2)
+    for n in ([0, 0, 0], [1, 0, 0], [0, -1, 0], [1, -1, 0])
+        set_slater_koster!(sys1, Bond(1, 2, n); shells=:p, sk...)
+    end
+    bands(sys, k) = eigvals(Hermitian(first(Sunny.mean_field_hamiltonians(sys, Sunny.Vec3(k)))))
+    for k in ([0.1, 0.27, 0], [1/2, 0, 0], [0.3, 0.45, 0.2])
+        @test bands(sys, k) ≈ bands(sys1, k)
+    end
+
+    # d orbitals on a triangular site (D6h): z², (xz, yz), (xy, x²-y²)
+    cryst = Crystal(lattice_vectors(1, 1, 10, 90, 90, 120), [[0, 0, 0]])
+    sys = ElectronicSystem(cryst; orbitals=5)
+    set_crystal_field!(sys, 1, Diagonal([0.3, 0.1, 0.1, -0.2, -0.2]); shells=:d)
+    @test onsite(sys, 1) ≈ Diagonal([0.3, 0.1, 0.1, -0.2, -0.2])
+    @test_throws "breaks its site symmetry" set_crystal_field!(sys, 1, Diagonal([0.3, 0.1, 0.2, -0.2, -0.2]); shells=:d)
+end
+
+@testitem "Electronic vacancies" begin
+    using LinearAlgebra
+
+    # Two-orbital square lattice in a 2×2 supercell. One site is removed with
+    # `set_vacancy_at!`, or by hand: hoppings cut and its levels pushed far up.
+    cryst = Crystal(lattice_vectors(1, 1, 10, 90, 90, 90), [[0, 0, 0]])
+    T = [1.0 0.2; 0.2 0.7]
+    vac = (1, 1, 1, 1)
+    function build(; mode)
+        sys = ElectronicSystem(cryst; orbitals=2, dims=(2, 2, 1), seed=0)
+        set_hopping!(sys, T, Bond(1, 1, [1, 0, 0]))
+        set_onsite_potential!(sys, Diagonal([0.0, 0.3]), 1)
+        set_kanamori!(sys, 1; U=3.0, J=0.6)
+        sys = to_inhomogeneous(sys)
+        if mode == :vacancy
+            set_vacancy_at!(sys, vac)
+        elseif mode == :manual
+            for nb in ((2, 1, 1, 1), (1, 2, 1, 1))
+                set_hopping_at!(sys, zeros(2, 2), vac, nb; offset=[1, 0, 0] .* (nb[1] - 1) .+ [0, 1, 0] .* (nb[2] - 1))
+                set_hopping_at!(sys, zeros(2, 2), vac, nb; offset=-([1, 0, 0] .* (nb[1] - 1) .+ [0, 1, 0] .* (nb[2] - 1)))
+            end
+            set_onsite_potential_at!(sys, 100.0, vac)
+            set_kanamori_at!(sys, vac; U=0.0, J=0.0)
+        end
+        for site in Sunny.eachsite(sys)
+            Tuple(site) == vac && mode != :manual && continue
+            set_mean_field!(sys, Tuple(site) == vac ? (0, 0) : ([0.5, 0.3], [0.2, 0.1]), site)
+        end
+        return sys
+    end
+
+    sys = build(; mode=:vacancy)
+    @test Sunny.norb_at(sys, vac) == 0
+    @test all(isempty(Sunny.interactions_inhomog(sys)[site].pair) == (Tuple(site) == vac) for site in Sunny.eachsite(sys))
+    @test all(Sunny.bonded_site(site, pc.bond, sys.dims) != CartesianIndex(vac) for site in Sunny.eachsite(sys) for pc in Sunny.interactions_inhomog(sys)[site].pair)
+    @test_throws "is vacant" set_hubbard_at!(sys, 1.0, vac)
+    @test_throws "is vacant" set_onsite_potential_at!(sys, 1.0, vac)
+    @test_throws "is vacant" set_hopping_at!(sys, 1.0, vac, (2, 1, 1, 1))
+    @test_throws "must be zero" set_mean_field!(sys, (0.1, 0), vac)
+
+    # Filling counts only occupied sites: 3 sites × 1.4 electrons
+    kw = (; kT=0.05, dq=1/8, init=:system, mixing=0.4, maxiters=3000)
+    mft = MeanFieldTheory(sys; filling=1.4, kw...)
+    @test mft.converged
+    @test mft.nelec ≈ 3 * 1.4
+    @test mft.mean_fields[vac...] == Sunny.Vec2(0, 0)
+
+    # Same state and spectrum as the hand-made vacancy
+    mft2 = MeanFieldTheory(build(; mode=:manual); electrons_per_cell=3 * 1.4 / 4, kw...)
+    @test mft2.converged
+    @test mft.μ ≈ mft2.μ atol=1e-6
+    @test isapprox(mft.mean_fields, mft2.mean_fields; atol=1e-6)
+
+    qs = [[1/8, 0, 0], [3/8, 1/4, 0]]
+    energies = range(0.05, 4, 20)
+    kernel = lorentzian(; fwhm=0.1)
+    res1 = intensities(RPA(mft; measure=ssf_trace(sys)), qs; energies, kernel)
+    res2 = intensities(RPA(mft2; measure=ssf_trace(build(; mode=:manual))), qs; energies, kernel)
+    @test isapprox(res1.data, res2.data; rtol=1e-5, atol=1e-8)
+end
+
+@testitem "Density of states" begin
+    using LinearAlgebra
+
+    # Two-orbital ferromagnetic chain in a supercell of two cells
+    cryst = Crystal(lattice_vectors(1, 2, 10, 90, 90, 90), [[0, 0, 0]])
+    sys = ElectronicSystem(cryst; orbitals=2, dims=(2, 1, 1), seed=0)
+    set_hopping!(sys, [1.0 0.2; 0.2 0.6], Bond(1, 1, [1, 0, 0]))
+    set_onsite_potential!(sys, Diagonal([0.0, 0.3]), 1)
+    set_kanamori!(sys, 1; U=8.0, J=2.0)
+    for site in Sunny.eachsite(sys)
+        set_mean_field!(sys, ([0.4, 0.3], [0.2, 0.1]), site)
+    end
+    kT = 0.05
+    mft = MeanFieldTheory(sys; filling=1.0, kT, dq=1/100, init=:system)
+    @test mft.converged
+
+    energies = range(-12, 12, 4801)
+    dE = step(energies)
+    kernel = gaussian(fwhm=0.1)
+    dos = density_of_states(mft, energies; kernel)
+    @test dos.μ == mft.μ
+
+    # Each spin integrates to the orbitals per chemical cell; the occupied part
+    # reproduces the mean-field occupations
+    @test sum(dos.up) * dE ≈ 2 atol=1e-6
+    @test sum(dos.down) * dE ≈ 2 atol=1e-6
+    f = @. 1 / (exp((energies - mft.μ) / kT) + 1)
+    nup, ndn = mft.mean_fields[1]
+    @test sum(dos.up .* f) * dE ≈ nup atol=2e-3
+    @test sum(dos.down .* f) * dE ≈ ndn atol=2e-3
+
+    # Projections: one site of two carries the per-cell DOS by translation
+    # symmetry, and orbitals sum to their site
+    site = density_of_states(mft, energies; kernel, sites=[(1, 1, 1, 1)])
+    @test site.up ≈ dos.up
+    o1 = density_of_states(mft, energies; kernel, sites=[(1, 1, 1, 1)], orbitals=[1])
+    o2 = density_of_states(mft, energies; kernel, sites=[(1, 1, 1, 1)], orbitals=[2])
+    @test o1.up + o2.up ≈ site.up
+    @test sum(o1.up .* f) * dE ≈ real(mft.densities[1][1][1, 1]) atol=2e-3
+    @test_throws "Orbital indices" density_of_states(mft, energies; kernel, orbitals=[3])
+
+    # A finer grid keeps the sum rule
+    fine = density_of_states(mft, energies; kernel, dq=1/200)
+    @test sum(fine.up) * dE ≈ 2 atol=1e-6
 end

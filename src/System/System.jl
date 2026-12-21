@@ -92,7 +92,16 @@ function System(crystal::Crystal, moments::Vector{Pair{Int, Moment}}, mode::Symb
     return dims == (1, 1, 1) ? ret : repeat_periodically(ret, dims)
 end
 
-function ElectronicSystem(crystal::Crystal;
+"""
+    ElectronicSystem(crystal::Crystal; orbitals=1, dims=(1, 1, 1), seed=nothing)
+
+An electronic tight-binding system on `crystal`. Each atom carries `orbitals`
+orbitals, given either as one integer for all atoms or as a list with one entry
+per atom. Symmetry-equivalent atoms must have the same number of orbitals.
+Orbitals are treated as labels: when a coupling is propagated by symmetry, it
+is assumed that each orbital maps to itself (as for an s orbital).
+"""
+function ElectronicSystem(crystal::Crystal; orbitals=1,
                 dims::NTuple{3,Int}=(1, 1, 1), seed=nothing) 
 
     # Symops must be non-empty
@@ -102,11 +111,16 @@ function ElectronicSystem(crystal::Crystal;
     @assert isnothing(crystal.root) || crystal.latvecs == crystal.root.latvecs
 
     na = natoms(crystal)
-    # TODO fix "empty_interactions for ElectronicSystem
-    interactions = empty_interactions(na)
+    norbs = orbitals isa Integer ? fill(Int(orbitals), na) : collect(Int, orbitals)
+    length(norbs) == na || error("Provide `orbitals` as an integer or a list with $na entries.")
+    all(>=(1), norbs) || error("Each atom needs at least one orbital.")
+    for i in 1:na, j in all_symmetry_related_atoms(crystal, i)
+        norbs[i] == norbs[j] || error("Symmetry-equivalent atoms $i and $j must have the same number of orbitals.")
+    end
+    interactions = empty_interactions(norbs)
 
     extfield = zeros(Vec3, 1, 1, 1, na)
-    mean_fields = fill(zero(Vec2), 1, 1, 1, na)
+    mean_fields = [zero_density(norbs[i]) for _ in 1:1, _ in 1:1, _ in 1:1, i in 1:na]
 
     rng = isnothing(seed) ? Random.Xoshiro(rand(UInt64, 4)...) : Random.Xoshiro(seed)
 
