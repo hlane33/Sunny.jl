@@ -112,7 +112,7 @@ function set_vacancy_at!(sys::ElectronicSystem, site::Site)
     end
 
     ints[site] = ElectronicInteractions(0, zero_density(0), 0.0, 0.0, 0.0, 0.0, ElectronicPairCoupling[])
-    sys.mean_fields[site] = zero_density(0)
+    sys.mean_fields[site] = zero_spin_density(0)
     return
 end
 

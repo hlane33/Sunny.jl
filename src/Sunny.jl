@@ -136,7 +136,7 @@ include("RPA/RPA_slater_koster.jl")
 include("RPA/RPA_intensities.jl")
 export set_hopping!, set_hopping_at!, set_onsite_potential!, set_onsite_potential_at!, set_hubbard!,
     set_hubbard_at!, set_kanamori!, set_kanamori_at!, set_slater_koster!, set_crystal_field!, set_mean_field!, MeanFieldTheory, RPA,
-    density_of_states
+    density_of_states, free_energy
 
 include("EntangledUnits/TypesAndAliasing.jl")
 include("EntangledUnits/EntangledUnits.jl")

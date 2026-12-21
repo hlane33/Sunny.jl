@@ -468,7 +468,80 @@ section("Slater-Koster between different shells") do
     check("flat shell list [:d, :p, :p] refused for d/p/p atoms", refused)
 end
 
-# ### 11. Warnings and edge cases
+# ### 11. Noncollinear states
+#
+# A collinear state solved with spinor Hamiltonians (`noncollinear=true`) must
+# reproduce the collinear solver. The free energy must satisfy ``dF/dN = μ``
+# and, for the Hubbard model, ``dF/dU = ⟨n_↑⟩⟨n_↓⟩ - |⟨c^†_↑ c_↓⟩|^2``. On the
+# half-filled triangular lattice the 120° state must win, and at large ``U``
+# its RPA magnons must approach spin-wave theory for the Heisenberg model with
+# ``J = 4t^2/U``, with relative corrections of order ``t^2/U^2``.
+
+section("Noncollinear states") do
+    sys = polarize!(chain(; U=12.0), (0.3, 0.2))
+    kw = (; filling=0.5, kT=0.02, dq=1/200, init=:system, tol=1e-10)
+    mc = MeanFieldTheory(sys; kw...)
+    mn = MeanFieldTheory(sys; noncollinear=true, kw...)
+    check("spinor solver = collinear solver for a collinear state",
+          maximum(abs, mn.spin_densities[1] - mc.spin_densities[1]) < 1e-9 && abs(free_energy(mn) - free_energy(mc)) < 1e-9;
+          detail=fmt(maximum(abs, mn.spin_densities[1] - mc.spin_densities[1])))
+    E = range(0.05, 4, 40)
+    a = intensities(RPA(mc; measure=Sperp(sys)), [[0.1, 0, 0], [0.3, 0, 0]]; energies=E, kernel=lorentzian(fwhm=0.05)).data
+    b = intensities(RPA(mn; measure=Sperp(sys)), [[0.1, 0, 0], [0.3, 0, 0]]; energies=E, kernel=lorentzian(fwhm=0.05)).data
+    check("spin-mixing RPA = three-sector RPA for a collinear state", relerr(b, a) < 1e-8; detail=fmt(relerr(b, a)))
+
+    function hub(U, f)
+        sys = chain(; U)
+        set_mean_field!(sys, (1, 1, 1, 1); n=f, S=[0.1, 0.05, 0.02])
+        ## kT = 0.3 gives a partially polarized, tilted state: every term counts
+        MeanFieldTheory(sys; filling=f, kT=0.3, dq=1/400, init=:system, noncollinear=true, tol=1e-12, maxiters=20000)
+    end
+    m0, h = hub(5.0, 0.6), 1e-4
+    ρ = m0.spin_densities[1]
+    dU = (free_energy(hub(5.0 + h, 0.6)) - free_energy(hub(5.0 - h, 0.6))) / 2h
+    dN = (free_energy(hub(5.0, 0.6 + h)) - free_energy(hub(5.0, 0.6 - h))) / 2h
+    Eint = real(ρ[1, 1] * ρ[2, 2] - ρ[1, 2] * ρ[2, 1])
+    check("free energy: dF/dU = interaction energy / U", abs(dU - Eint) < 1e-6; detail="$(round(dU; digits=7)) vs $(round(Eint; digits=7))")
+    check("free energy: dF/dN = μ", abs(dN - m0.μ) < 1e-6; detail="$(round(dN; digits=7)) vs $(round(m0.μ; digits=7))")
+
+    tri = Crystal(lattice_vectors(1, 1, 10, 90, 90, 120), [[0, 0, 0]])
+    θ(x, y) = 2π * (x + y) / 3
+    function triangular(U, order)
+        sys = ElectronicSystem(tri; dims=(3, 3, 1), seed=0)
+        set_hopping!(sys, 1.0, Bond(1, 1, [1, 0, 0]))
+        set_hubbard!(sys, U, 1)
+        for x in 1:3, y in 1:3
+            S = order == :spiral ? 0.3 * [cos(θ(x, y)), sin(θ(x, y)), 0] : [0, 0, 0.3 * (order == :ferro ? 1 : (-1)^x)]
+            set_mean_field!(sys, (x, y, 1, 1); n=1.0, S)
+        end
+        return sys
+    end
+    kw = (; filling=1.0, kT=0.02, dq=1/8, init=:system, mixing=0.3, maxiters=4000)
+    Fs = [free_energy(MeanFieldTheory(triangular(10.0, o); noncollinear=(o == :spiral), kw...)) for o in (:spiral, :stripe, :ferro)]
+    check("triangular, U = 10: 120° state has the lowest free energy", Fs[1] < minimum(Fs[2:3]);
+          detail="120°: $(round(Fs[1]; digits=4)), stripe: $(round(Fs[2]; digits=4)), ferro: $(round(Fs[3]; digits=4))")
+
+    for U in (16.0, 64.0)
+        sys = triangular(U, :spiral)
+        mft = MeanFieldTheory(sys; noncollinear=true, kw...)
+        qs = [[8/24, 0, 0], [12/24, 0, 0]]
+        E = range(0.001, 0.6, 1200) .* (16 / U)
+        kernel = lorentzian(fwhm=0.01 * 16 / U)
+        res = intensities(RPA(mft; measure=ssf_trace(sys)), qs; energies=E, kernel).data
+        spins = System(tri, [1 => Moment(s=1/2, g=2)], :dipole; dims=(3, 3, 1))
+        set_exchange!(spins, 4 / U, Bond(1, 1, [1, 0, 0]))
+        for x in 1:3, y in 1:3
+            set_dipole!(spins, [cos(θ(x, y)), sin(θ(x, y)), 0], (x, y, 1, 1))
+        end
+        lswt = intensities(SpinWaveTheory(spins; measure=ssf_trace(spins)), qs; energies=E, kernel).data
+        peaks(c) = [E[i] for i in 2:length(c)-1 if c[i] > c[i-1] && c[i] >= c[i+1] && c[i] > 0.05maximum(c)]
+        ratios = reduce(vcat, [peaks(res[:, i]) ./ peaks(lswt[:, i]) for i in 1:2])
+        check("triangular 120°, U = $(Int(U)): RPA magnons / Heisenberg LSWT", maximum(abs, ratios .- 1) < 2.5 * (16 / U)^2 * 0.15;
+              detail="ratios $(round.(ratios; digits=3))")
+    end
+end
+
+# ### 12. Warnings and edge cases
 #
 # Off-grid q must warn; on-grid q must not. A ferromagnet known to be unstable
 # (the chain at U = 6) must trigger the negative-intensity warning. Empty and

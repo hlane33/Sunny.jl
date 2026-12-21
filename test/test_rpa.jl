@@ -589,3 +589,109 @@ end
     fine = density_of_states(mft, energies; kernel, dq=1/200)
     @test sum(fine.up) * dE ≈ 2 atol=1e-6
 end
+
+@testitem "Noncollinear mean field and RPA" begin
+    using LinearAlgebra
+
+    # A collinear state solved with spinor Hamiltonians must reproduce the
+    # collinear solver, and rotating its seed must rotate the spectrum.
+    chain = Crystal(lattice_vectors(1, 2, 10, 90, 90, 90), [[0, 0, 0]])
+    function hund(S)
+        sys = ElectronicSystem(chain; orbitals=2, seed=0)
+        set_hopping!(sys, [1.0 0.2; 0.2 0.6], Bond(1, 1, [1, 0, 0]))
+        set_onsite_potential!(sys, Diagonal([0.0, 0.3]), 1)
+        set_kanamori!(sys, 1; U=8.0, J=2.0)
+        set_mean_field!(sys, (1, 1, 1, 1); n=1.0, S)
+        return sys
+    end
+    kw = (; filling=1.0, kT=0.05, dq=1/100, init=:system, tol=1e-10, maxiters=5000)
+    sysz, sysx = hund([0, 0, 0.3]), hund([0.3, 0, 0])
+    @test_throws "mix spins" MeanFieldTheory(sysx; kw...)
+    mc = MeanFieldTheory(sysz; kw...)
+    mz = MeanFieldTheory(sysz; noncollinear=true, kw...)
+    mx = MeanFieldTheory(sysx; noncollinear=true, kw...)
+    @test mc.converged && mz.converged && mx.converged
+    @test mc.spins[1] ≈ [0, 0, 0.5] atol=1e-8
+    @test mz.spin_densities[1] ≈ mc.spin_densities[1] atol=1e-9
+    @test mx.spins[1] ≈ [0.5, 0, 0] atol=1e-8
+    @test free_energy(mz) ≈ free_energy(mc) atol=1e-9
+    @test free_energy(mx) ≈ free_energy(mc) atol=1e-9
+    @test length(dispersion(mz, [[0.1, 0, 0]]).bands) == 4
+
+    qs = [[3/100, 0, 0], [30/100, 0, 0]]
+    E = range(0.02, 6, 30)
+    kernel = lorentzian(fwhm=0.1)
+    spectrum(m, sys, f) = intensities(RPA(m; measure=ssf_custom(f, sys)), qs; energies=E, kernel).data
+    for f in ((q, s) -> real(s[1, 1]), (q, s) -> real(s[3, 3]), (q, s) -> imag(s[1, 2]))
+        @test isapprox(spectrum(mz, sysz, f), spectrum(mc, sysz, f); rtol=1e-8, atol=1e-8)
+    end
+    @test isapprox(spectrum(mx, sysx, (q, s) -> real(s[1, 1])), spectrum(mc, sysz, (q, s) -> real(s[3, 3])); rtol=1e-6)
+    @test isapprox(spectrum(mx, sysx, (q, s) -> real(s[2, 2] + s[3, 3])), spectrum(mc, sysz, (q, s) -> real(s[1, 1] + s[2, 2])); rtol=1e-6)
+
+    # Free energy: dF/dN = μ and dF/dU = ⟨n↑⟩⟨n↓⟩ - |⟨c†↑ c↓⟩|² (Hubbard, J = 0)
+    function hub(U)
+        sys = ElectronicSystem(chain; seed=0)
+        set_hopping!(sys, 1.0, Bond(1, 1, [1, 0, 0]))
+        set_hubbard!(sys, U, 1)
+        set_mean_field!(sys, (1, 1, 1, 1); n=0.6, S=[0.1, 0.05, 0.02])
+        return sys
+    end
+    # At kT = 0.3 the state is partially polarized and tilted, so every term of
+    # the interaction energy contributes
+    m(U, f) = MeanFieldTheory(hub(U); filling=f, kT=0.3, dq=1/200, init=:system, noncollinear=true, tol=1e-12, maxiters=20000)
+    m0 = m(5.0, 0.6)
+    @test 0.15 < norm(m0.spins[1]) < 0.25
+    @test abs(m0.spin_densities[1][1, 2]) > 0.15
+    ρ = m0.spin_densities[1]
+    h = 1e-4
+    @test (free_energy(m(5.0 + h, 0.6)) - free_energy(m(5.0 - h, 0.6))) / 2h ≈ real(ρ[1, 1] * ρ[2, 2] - ρ[1, 2] * ρ[2, 1]) atol=1e-6
+    @test (free_energy(m(5.0, 0.6 + h)) - free_energy(m(5.0, 0.6 - h))) / 2h ≈ m0.μ atol=1e-6
+
+    # Half-filled triangular Hubbard model: the 120° state has the lowest free
+    # energy, and at large U its RPA magnons approach spin-wave theory for the
+    # Heisenberg model with J = 4t²/U (corrections of relative order t²/U²).
+    tri = Crystal(lattice_vectors(1, 1, 10, 90, 90, 120), [[0, 0, 0]])
+    θ(x, y) = 2π * (x + y) / 3
+    function triangular(U, order)
+        sys = ElectronicSystem(tri; dims=(3, 3, 1), seed=0)
+        set_hopping!(sys, 1.0, Bond(1, 1, [1, 0, 0]))
+        set_hubbard!(sys, U, 1)
+        for x in 1:3, y in 1:3
+            S = order == :spiral ? 0.3 * [cos(θ(x, y)), sin(θ(x, y)), 0] : [0, 0, 0.3 * (order == :ferro ? 1 : (-1)^x)]
+            set_mean_field!(sys, (x, y, 1, 1); n=1.0, S)
+        end
+        return sys
+    end
+    kw = (; filling=1.0, kT=0.02, dq=1/8, init=:system, mixing=0.3, maxiters=4000)
+    F(order) = free_energy(MeanFieldTheory(triangular(10.0, order); noncollinear=(order == :spiral), kw...))
+    @test F(:spiral) < F(:stripe) - 0.1
+    @test F(:spiral) < F(:ferro) - 0.1
+
+    U = 32.0
+    sys = triangular(U, :spiral)
+    mft = MeanFieldTheory(sys; noncollinear=true, kw...)
+    @test mft.converged
+    S = vec(mft.spins)
+    @test norm(sum(S)) < 1e-8
+    @test all(s -> norm(s) ≈ norm(S[1]), S)
+    @test dot(S[1], S[2]) / (norm(S[1]) * norm(S[2])) ≈ -1/2 atol=1e-8
+
+    qs = [[8/24, 0, 0], [12/24, 0, 0]]
+    E = range(0.001, 0.6, 1200) .* (16 / U)
+    kernel = lorentzian(fwhm=0.01 * 16 / U)
+    res = intensities(RPA(mft; measure=ssf_trace(sys)), qs; energies=E, kernel)
+    @test minimum(res.data) > -1e-6 * maximum(res.data)
+
+    spins = System(tri, [1 => Moment(s=1/2, g=2)], :dipole; dims=(3, 3, 1))
+    set_exchange!(spins, 4 / U, Bond(1, 1, [1, 0, 0]))
+    for x in 1:3, y in 1:3
+        set_dipole!(spins, [cos(θ(x, y)), sin(θ(x, y)), 0], (x, y, 1, 1))
+    end
+    lswt = intensities(SpinWaveTheory(spins; measure=ssf_trace(spins)), qs; energies=E, kernel)
+    peaks(c) = [E[i] for i in 2:length(c)-1 if c[i] > c[i-1] && c[i] >= c[i+1] && c[i] > 0.05maximum(c)]
+    for iq in 1:2
+        a, b = peaks(res.data[:, iq]), peaks(lswt.data[:, iq])
+        @test length(a) == length(b)
+        @test all(r -> 0.94 < r < 1.0, a ./ b)
+    end
+end

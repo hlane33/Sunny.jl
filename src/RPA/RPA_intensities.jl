@@ -21,6 +21,12 @@ Goldstone modes are gapless). Spin conservation decouples three sectors:
     ``\\mathcal{S}^{xx}``, ``\\mathcal{S}^{yy}``, ``\\mathcal{S}^{xy}`` and, in
     an ordered state, the magnon modes. For one orbital, the vertex is ``-U``.
 
+For a noncollinear state (`noncollinear=true` in [`MeanFieldTheory`](@ref)),
+spin is not conserved by the mean field, and all operators ``c^†_{iα} c_{iβ}``
+over spin-orbitals form one sector, with the same vertex ``Γ``. This yields all
+nine components ``\\mathcal{S}^{αβ}`` and costs roughly 16 times more per
+``(𝐪, ω)``.
+
 The structure factor follows from the fluctuation-dissipation theorem at the
 electronic temperature `mft.kT`. The normalization is per chemical cell, as
 for [`SpinWaveTheory`](@ref).
@@ -31,18 +37,20 @@ struct RPA
     μ       :: Float64                 # Chemical potential, consistent with states below
     Es      :: Array{Float64, 3}       # Energies [band, spin, k]
     ψs      :: Array{ComplexF64, 4}    # Bloch states [orbital, band, spin, k]
-    ranges  :: Vector{UnitRange{Int}}  # Orbital indices of each site
+    ranges  :: Vector{Vector{Int}}     # Orbital (collinear) or spin-orbital (noncollinear) indices of each site
     pairidx :: Vector{Matrix{Int}}     # pairidx[i][a, b] indexes operator c†_{ia} c_{ib}
-    Γ       :: NamedTuple              # Vertices for sectors L (longitudinal), pm, mp
-    proj    :: Matrix{Float64}         # Sums orbital-diagonal operators of each site
+    Γ       :: NamedTuple              # Vertices for sectors L (longitudinal), pm, mp; or `full`
+    proj    :: Matrix{Float64}         # Collinear: sums orbital-diagonal operators of each site
+    spinproj :: Matrix{ComplexF64}     # Noncollinear: rows (μ, i) give S^μ_i in terms of the operators
 end
 
-# Indexing of the onsite operators c†_{ia} c_{ib}, one block of norb² per site
-function pair_indices(ints)
+# Indexing of the onsite operators c†_{ia} c_{ib}, one block of n² per site,
+# where n is the number of orbitals (collinear) or spin-orbitals (noncollinear)
+pair_indices(ints) = pair_indices_for_sizes([int.norb for int in ints])
+function pair_indices_for_sizes(sizes)
     pairidx = Matrix{Int}[]
     offset = 0
-    for int in ints
-        n = int.norb
+    for n in sizes
         push!(pairidx, offset .+ [(a - 1) * n + b for a in 1:n, b in 1:n])
         offset += n^2
     end
@@ -73,8 +81,10 @@ function RPA(mft::MeanFieldTheory; measure::MeasureSpec)
     end
     eltype(measure.observables) == Vec3 || error("Measure must contain dipole observables.")
 
+    mft.noncollinear && return noncollinear_rpa(mft, measure)
+
     ints = interactions_homog(mft.sys)
-    ranges = orbital_ranges(ints)
+    ranges = collect.(orbital_ranges(ints))
     pairidx, M = pair_indices(ints)
 
     # Vertices of the three spin sectors. Longitudinal operators are ordered
@@ -90,37 +100,49 @@ function RPA(mft::MeanFieldTheory; measure::MeasureSpec)
         proj[i, pairidx[i][a, a]] = 1
     end
 
-    Es, ψs = bloch_states(mft.sys, mft.qs)
+    Es, ψs = bloch_states(mft.sys, mft.qs; noncollinear=false)
     # Recompute μ for the final mean fields, so that χ₀ is exactly consistent
     # with the self-consistency condition (required for Goldstone modes).
     μ = solve_chemical_potential(Es, mft.nelec, mft.kT)
-    return RPA(mft, measure, μ, Es, ψs, ranges, pairidx, (; L, pm, mp), proj)
+    return RPA(mft, measure, μ, Es, ψs, ranges, pairidx, (; L, pm, mp), proj, zeros(ComplexF64, 0, 0))
+end
+
+# RPA about a noncollinear state: one sector of operators O = c†_{iα} c_{iβ}
+# over spin-orbitals α = (a, σ), with vertex Γ[(γ, α), (β, δ)] = W[α, β, γ, δ].
+function noncollinear_rpa(mft::MeanFieldTheory, measure::MeasureSpec)
+    ints = interactions_homog(mft.sys)
+    ranges = orbital_ranges(ints)
+    No = last(last(ranges))
+    so = spin_orbital_indices(ranges, No)
+    pairidx, M = pair_indices_for_sizes([2int.norb for int in ints])
+
+    Γ = zeros(ComplexF64, M, M)
+    for (i, int) in enumerate(ints)
+        W = hartree_fock_vertex(int)
+        idx = pairidx[i]
+        m = 2int.norb
+        for δ in 1:m, β in 1:m, α in 1:m, γ in 1:m
+            Γ[idx[γ, α], idx[β, δ]] = W[α, β, γ, δ]
+        end
+    end
+
+    # S^μ_i = ½ Σ_a Σ_σσ' τ^μ_σσ' c†_{iaσ} c_{iaσ'}. Row (μ - 1) Na + i.
+    Na = length(ints)
+    τ = ([0 1; 1 0], [0 -im; im 0], [1 0; 0 -1])
+    spinproj = zeros(ComplexF64, 3Na, M)
+    for (i, int) in enumerate(ints), a in 1:int.norb, μ in 1:3, σ in 1:2, σ′ in 1:2
+        n = int.norb
+        spinproj[(μ - 1) * Na + i, pairidx[i][spin_orbital(a, σ, n), spin_orbital(a, σ′, n)]] = τ[μ][σ, σ′] / 2
+    end
+
+    Es, ψs = bloch_states(mft.sys, mft.qs; noncollinear=true)
+    μ = solve_chemical_potential(Es, mft.nelec, mft.kT)
+    return RPA(mft, measure, μ, Es, ψs, so, pairidx, (; full=Γ), zeros(0, 0), spinproj)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", rpa::RPA)
     printstyled(io, "RPA\n"; bold=true, color=:underline)
     print(io, "  ", nsites(rpa.mft.sys), " sites, ", length(rpa.mft.qs), " k-points, kT = ", rpa.mft.kT)
-end
-
-# Diagonalize the mean-field Hamiltonians at each wavevector in RLU of the
-# flattened cell
-function bloch_states(sys::ElectronicSystem, ks_reshaped)
-    ints = interactions_homog(sys)
-    ranges = orbital_ranges(ints)
-    No = last(last(ranges))
-    Σs = hartree_fock_potentials(ints, hartree_fock_vertex.(ints), vec(sys.mean_fields))
-    Hs = (zeros(ComplexF64, No, No), zeros(ComplexF64, No, No))
-    Es = zeros(No, 2, length(ks_reshaped))
-    ψs = zeros(ComplexF64, No, No, 2, length(ks_reshaped))
-    for (ik, k) in enumerate(ks_reshaped)
-        mean_field_hamiltonians!(Hs..., ints, ranges, Σs, k)
-        for s in 1:2
-            F = eigen!(Hermitian(Hs[s]))
-            Es[:, s, ik] .= F.values
-            ψs[:, :, s, ik] .= F.vectors
-        end
-    end
-    return Es, ψs
 end
 
 # Particle-hole pairs for the bubble χ₀(q, ω) = (1/Nk) Σₚ wₚ vₚ vₚ† / (ω - Δₚ + iη)
@@ -130,7 +152,7 @@ function particle_hole_pairs(rpa::RPA, Es_kq, ψs_kq, s1, s2)
     (; μ, Es, ψs, ranges, pairidx) = rpa
     kT = rpa.mft.kT
     No, _, _, Nk = size(ψs)
-    M = size(rpa.proj, 2)
+    M = sum(length, pairidx; init=0)
     V = zeros(ComplexF64, M, Nk * No^2)
     ws = zeros(Float64, Nk * No^2)
     Δs = zeros(Float64, Nk * No^2)
@@ -198,6 +220,20 @@ function rpa_susceptibility!(χ, pairs, Γ, proj, ω, η)
     return χ
 end
 
+# Noncollinear version: a single sector over all spin-orbital operators.
+# χ^{μν}_{ij} = Σ P^μ_i χ P^ν_j†, with P = `spinproj`.
+function rpa_susceptibility_noncollinear!(χ, pairs, Γ, P, ω, η)
+    M = size(P, 2)
+    Na = size(χ, 3)
+    χ0 = bare_susceptibility!(zeros(ComplexF64, M, M), pairs, ω, η)
+    χr = (I - χ0 * Γ) \ χ0
+    C = P * χr * P'
+    for j in 1:Na, ν in 1:3, i in 1:Na, μ in 1:3
+        χ[μ, ν, i, j] = C[(μ - 1) * Na + i, (ν - 1) * Na + j]
+    end
+    return χ
+end
+
 # Thermal factor 1 + n_B(ω), with sign. Singular at ω = 0.
 function bose_prefactor(ω, kT)
     return -1 / expm1(-ω / kT)
@@ -211,7 +247,11 @@ damping(ω, η) = η * abs(tanh(ω / η))
 
 # Structure factor matrix for the observables at a single energy ω ≠ 0
 function rpa_structure_factor!(Sobs, χ, A, pairs, rpa::RPA, ω, η, kT, Ncells)
-    rpa_susceptibility!(χ, pairs, rpa.Γ, rpa.proj, ω, damping(ω, η))
+    if rpa.mft.noncollinear
+        rpa_susceptibility_noncollinear!(χ, only(pairs), rpa.Γ.full, rpa.spinproj, ω, damping(ω, η))
+    else
+        rpa_susceptibility!(χ, pairs, rpa.Γ, rpa.proj, ω, damping(ω, η))
+    end
     Na = size(χ, 3)
     Nobs = size(A, 1)
 
@@ -284,11 +324,15 @@ function rpa_intensities_chunk!(data, rpa::RPA, qpts, iqs, energies, η, divisio
             A[μ, :, i] .= pref * measure.observables[μ, sites[i]]
         end
 
-        Es_kq, ψs_kq = bloch_states(sys, [k + q_reshaped for k in mft.qs])
-        pairs = (particle_hole_pairs(rpa, Es_kq, ψs_kq, 1, 1),
-                 particle_hole_pairs(rpa, Es_kq, ψs_kq, 2, 2),
-                 particle_hole_pairs(rpa, Es_kq, ψs_kq, 1, 2),
-                 particle_hole_pairs(rpa, Es_kq, ψs_kq, 2, 1))
+        Es_kq, ψs_kq = bloch_states(sys, [k + q_reshaped for k in mft.qs]; mft.noncollinear)
+        pairs = if mft.noncollinear
+            (particle_hole_pairs(rpa, Es_kq, ψs_kq, 1, 1),)
+        else
+            (particle_hole_pairs(rpa, Es_kq, ψs_kq, 1, 1),
+             particle_hole_pairs(rpa, Es_kq, ψs_kq, 2, 2),
+             particle_hole_pairs(rpa, Es_kq, ψs_kq, 1, 2),
+             particle_hole_pairs(rpa, Es_kq, ψs_kq, 2, 1))
+        end
 
         for (iω, ω) in enumerate(energies)
             if abs(ω) < δ

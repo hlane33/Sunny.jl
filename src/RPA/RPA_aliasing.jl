@@ -11,7 +11,7 @@ function clone_system(sys::ElectronicSystem)
 
     ret = ElectronicSystem(origin_clone, crystal, dims,
                   interactions_clone, copy(extfield),
-                  map(ρ -> copy.(ρ), mean_fields), copy(rng))
+                  map(copy, mean_fields), copy(rng))
 
     return ret
 end
@@ -96,6 +96,10 @@ end
 
 zero_density(norb::Int) = (zeros(ComplexF64, norb, norb), zeros(ComplexF64, norb, norb))
 
+# Onsite density matrix over the 2norb spin-orbitals, ordered as
+# (orbitals ↑, orbitals ↓); see `spin_orbital`
+zero_spin_density(norb::Int) = zeros(ComplexF64, 2norb, 2norb)
+
 function empty_interactions(norbs::AbstractVector{Int})
     # Cannot use `fill` because the PairCoupling arrays must be
     # allocated separately for later mutation.
@@ -147,7 +151,7 @@ function reshape_supercell_aux(sys::ElectronicSystem, new_cryst::Crystal, new_di
     new_na               = natoms(new_cryst)
     new_ints             = empty_interactions(ones(Int, new_na)) # Overwritten by transfer_interactions!
     new_extfield         = zeros(Vec3, new_dims..., new_na)
-    new_mean_fields      = Array{SpinDensity}(undef, new_dims..., new_na)
+    new_mean_fields      = Array{Matrix{ComplexF64}}(undef, new_dims..., new_na)
 
     # The `origin` system always has dims=(1, 1, 1) and uses the original
     # crystal. Perform a clone because mutable updates to interactions in the
@@ -165,7 +169,7 @@ function reshape_supercell_aux(sys::ElectronicSystem, new_cryst::Crystal, new_di
     for new_site in eachsite(new_sys)
         site = position_to_site(sys, position_at(new_sys, new_site))
         new_sys.extfield[new_site]  = sys.extfield[site]
-        new_sys.mean_fields[new_site]   = copy.(sys.mean_fields[site])
+        new_sys.mean_fields[new_site]   = copy(sys.mean_fields[site])
     end
 
     return new_sys

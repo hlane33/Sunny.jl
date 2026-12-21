@@ -104,7 +104,8 @@ mutable struct ElectronicInteractions
     pair :: Vector{ElectronicPairCoupling}
 end
 
-# Onsite density matrices (ρ_up, ρ_down), with ρ_σ[a, b] = ⟨c†_{aσ} c_{bσ}⟩
+# Spin-diagonal blocks (ρ_up, ρ_down) of an onsite density matrix, with
+# ρ_σ[a, b] = ⟨c†_{aσ} c_{bσ}⟩. Also used for spin-resolved onsite potentials.
 const SpinDensity = NTuple{2, Matrix{ComplexF64}}
 
 mutable struct ModelParam
@@ -186,7 +187,7 @@ mutable struct ElectronicSystem
 
     # Dynamical variables and buffers (dims × natoms)
     const extfield         :: Array{Vec3, 4}            # External B field
-    const mean_fields      :: Array{SpinDensity, 4}     # Onsite density matrices
+    const mean_fields      :: Array{Matrix{ComplexF64}, 4} # Onsite spin-orbital density matrices (2norb × 2norb)
 
     # Global data
     const rng              :: Random.Xoshiro

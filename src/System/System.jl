@@ -120,7 +120,7 @@ function ElectronicSystem(crystal::Crystal; orbitals=1,
     interactions = empty_interactions(norbs)
 
     extfield = zeros(Vec3, 1, 1, 1, na)
-    mean_fields = [zero_density(norbs[i]) for _ in 1:1, _ in 1:1, _ in 1:1, i in 1:na]
+    mean_fields = [zero_spin_density(norbs[i]) for _ in 1:1, _ in 1:1, _ in 1:1, i in 1:na]
 
     rng = isnothing(seed) ? Random.Xoshiro(rand(UInt64, 4)...) : Random.Xoshiro(seed)
 
